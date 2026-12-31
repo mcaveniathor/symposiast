@@ -20,9 +20,65 @@ const MAX_DOWNLOAD: usize = 32 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 192 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 30_000;
 const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_FILE_BYTES: usize = 48 * 1024;
-const MAX_EVIDENCE_BYTES: usize = 320 * 1024;
-const MAX_EVIDENCE_FILES: usize = 48;
+
+/// Selection limits apply to evidence, independently of archive and agent job limits.
+#[derive(Clone, Debug, clap::Args)]
+pub struct CollectionOptions {
+    /// Prioritize an eligible file, directory or Rust module (e.g. src/net). Repeat in priority order.
+    #[arg(long, value_name = "PATH")]
+    pub focus: Vec<String>,
+    /// Maximum number of selected sources (1..=256).
+    #[arg(long, default_value_t = Self::default().max_files)]
+    pub max_files: usize,
+    /// Maximum retained KiB per source (1..=256).
+    #[arg(long, default_value_t = Self::default().max_file_kib)]
+    pub max_file_kib: usize,
+    /// Maximum total KiB of evidence (1..=1024).
+    #[arg(long, default_value_t = Self::default().max_evidence_kib)]
+    pub max_evidence_kib: usize,
+}
+
+impl Default for CollectionOptions {
+    fn default() -> Self {
+        Self {
+            focus: vec![],
+            max_files: 48,
+            max_file_kib: 48,
+            max_evidence_kib: 320,
+        }
+    }
+}
+
+impl CollectionOptions {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=256).contains(&self.max_files),
+            "--max-files must be in 1..=256"
+        );
+        ensure!(
+            (1..=256).contains(&self.max_file_kib),
+            "--max-file-kib must be in 1..=256"
+        );
+        ensure!(
+            (1..=1024).contains(&self.max_evidence_kib),
+            "--max-evidence-kib must be in 1..=1024"
+        );
+        for path in &self.focus {
+            ensure!(
+                !path.contains(['\\', ':'])
+                    && !path.contains(char::is_control)
+                    && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+                "expected a relative archive path for --focus, got {path:?}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn matches_focus(path: &str, focus: &str) -> bool {
+    path.strip_prefix(focus)
+        .is_some_and(|rest| matches!(rest, "" | ".rs") || rest.starts_with('/'))
+}
 
 #[derive(Debug, Deserialize)]
 struct IndexRelease {
@@ -59,6 +115,22 @@ struct ArchiveContents {
 /// Collect sources without running any downloaded code or checking out a branch.
 /// Existing nonempty output directories are never replaced.
 pub async fn collect(crate_name: &str, version: Option<&str>, root: &Path) -> Result<Bundle> {
+    collect_with_options(crate_name, version, root, &CollectionOptions::default()).await
+}
+
+/// Collect a published release with explicit selection priorities and bounds.
+pub async fn collect_with_options(
+    crate_name: &str,
+    version: Option<&str>,
+    root: &Path,
+    options: &CollectionOptions,
+) -> Result<Bundle> {
+    options.validate()?;
+    // Small evidence budgets must not truncate metadata before identity checks.
+    let file_limit = options
+        .max_file_kib
+        .max(CollectionOptions::default().max_file_kib)
+        * 1024;
     ensure!(
         valid_id(crate_name),
         "crate name must contain lowercase ASCII letters, digits, underscores, or hyphens"
@@ -84,7 +156,7 @@ pub async fn collect(crate_name: &str, version: Option<&str>, root: &Path) -> Re
     let archive_bytes = download(&client, &archive_url, MAX_DOWNLOAD).await?;
     verify_checksum(&archive_bytes, &selected.cksum)?;
     let crate_prefix = format!("{crate_name}-{}", selected.vers);
-    let published = read_archive(&archive_bytes, Some(&crate_prefix))
+    let published = read_archive(&archive_bytes, Some(&crate_prefix), file_limit)
         .context("read verified published crate archive")?;
     let manifest = published
         .files
@@ -121,9 +193,10 @@ pub async fn collect(crate_name: &str, version: Option<&str>, root: &Path) -> Re
                 .to_owned()
         })
         .collect();
-    let mut warnings = vec![
-        "Collection is bounded to 48 UTF-8 evidence files, 48 KiB per file, and 320 KiB total; examples and API documentation are sampled, not exhaustive. Rendered documentation and external documentation sites are not crawled.".to_owned(),
-    ];
+    let mut warnings = vec![format!(
+        "Collection is bounded to {} UTF-8 evidence files, {} KiB per file, and {} KiB total; examples and API documentation are sampled, not exhaustive. Rendered documentation and external documentation sites are not crawled.",
+        options.max_files, options.max_file_kib, options.max_evidence_kib
+    )];
     if published.omitted > 0 {
         warnings.push(format!("Published archive: {} eligible files omitted because they exceeded collection bounds or were not UTF-8 text.", published.omitted));
     }
@@ -155,7 +228,7 @@ pub async fn collect(crate_name: &str, version: Option<&str>, root: &Path) -> Re
             Some((owner, repo)) => {
                 let snapshot_url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{commit}");
                 match download(&client, &snapshot_url, MAX_DOWNLOAD).await
-                    .and_then(|bytes| read_archive(&bytes, None))
+                    .and_then(|bytes| read_archive(&bytes, None, file_limit))
                 {
                     Ok(snapshot) => {
                         if snapshot.special_files > 0 {
@@ -178,7 +251,7 @@ pub async fn collect(crate_name: &str, version: Option<&str>, root: &Path) -> Re
         warnings.push("No repository URL with a valid published VCS commit was available; repository-only documentation and examples were not collected. Unpinned repository HEAD was not substituted.".to_owned());
     }
 
-    let chosen = choose_evidence(candidates, &mut warnings);
+    let chosen = choose_evidence(candidates, options, &mut warnings)?;
     ensure!(!chosen.is_empty(), "no usable crate evidence collected");
     // Delay writes until required network, integrity, and parsing checks succeed.
     ensure_empty(root)?;
@@ -349,7 +422,11 @@ fn archive_path(path: &Path) -> Result<(String, String)> {
     Ok((prefix.to_owned(), relative.to_owned()))
 }
 
-fn read_archive(bytes: &[u8], expected_prefix: Option<&str>) -> Result<ArchiveContents> {
+fn read_archive(
+    bytes: &[u8],
+    expected_prefix: Option<&str>,
+    file_limit: usize,
+) -> Result<ArchiveContents> {
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder.take(MAX_EXPANDED + 1));
     let mut output = ArchiveContents::default();
@@ -397,8 +474,9 @@ fn read_archive(bytes: &[u8], expected_prefix: Option<&str>) -> Result<ArchiveCo
         let limit = if relative == "Cargo.toml" {
             512 * 1024
         } else {
-            MAX_FILE_BYTES
-        };
+            file_limit
+        }
+        .min(MAX_CANDIDATE_BYTES - retained);
         let mut content = Vec::new();
         (&mut entry).take(limit as u64).read_to_end(&mut content)?;
         if entry.size() > content.len() as u64 {
@@ -607,7 +685,28 @@ fn importance(candidate: &Candidate) -> (u8, usize, String) {
     )
 }
 
-fn choose_evidence(mut candidates: Vec<Candidate>, warnings: &mut Vec<String>) -> Vec<Candidate> {
+fn choose_evidence(
+    mut candidates: Vec<Candidate>,
+    options: &CollectionOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Candidate>> {
+    let budget = options.max_evidence_kib * 1024;
+    let priority = |candidate: &Candidate| {
+        if candidate.published
+            && matches!(
+                candidate.path.as_str(),
+                "Cargo.toml" | ".cargo_vcs_info.json"
+            )
+        {
+            0
+        } else {
+            options
+                .focus
+                .iter()
+                .position(|path| matches_focus(&candidate.path, path))
+                .map_or(usize::MAX, |index| index + 1)
+        }
+    };
     candidates.sort_by_key(|c| {
         (
             !c.published,
@@ -615,9 +714,23 @@ fn choose_evidence(mut candidates: Vec<Candidate>, warnings: &mut Vec<String>) -
             importance(c),
         )
     });
+    if !options.focus.is_empty() {
+        // Resolve duplicate content in favor of an explicitly requested path.
+        candidates.sort_by_cached_key(&priority);
+    }
     let mut hashes = BTreeSet::new();
     candidates.retain(|candidate| hashes.insert(sha256(candidate.text.as_bytes())));
     let eligible = candidates.len();
+    let focused_counts: Vec<_> = options
+        .focus
+        .iter()
+        .map(|path| {
+            candidates
+                .iter()
+                .filter(|candidate| matches_focus(&candidate.path, path))
+                .count()
+        })
+        .collect();
     let mut primary = Vec::new();
     let mut groups: BTreeMap<&str, VecDeque<Candidate>> = BTreeMap::new();
     for candidate in candidates {
@@ -657,19 +770,24 @@ fn choose_evidence(mut candidates: Vec<Candidate>, warnings: &mut Vec<String>) -
             }
         }
     }
+    if !options.focus.is_empty() {
+        // Preserve the ordinary interleaving inside each priority group.
+        ordered.sort_by_cached_key(&priority);
+    }
     let mut chosen = Vec::new();
     let mut used = 0;
     let mut selected_by_kind: BTreeMap<&str, usize> = BTreeMap::new();
     for mut candidate in ordered {
-        if chosen.len() == MAX_EVIDENCE_FILES || used >= MAX_EVIDENCE_BYTES {
+        if chosen.len() == options.max_files || used >= budget {
             break;
         }
-        if matches!(candidate.kind, "manifest" | "readme" | "changelog")
+        if priority(&candidate) == usize::MAX
+            && matches!(candidate.kind, "manifest" | "readme" | "changelog")
             && selected_by_kind.get(candidate.kind).copied().unwrap_or(0) >= 3
         {
             continue;
         }
-        let limit = MAX_FILE_BYTES.min(MAX_EVIDENCE_BYTES - used);
+        let limit = (options.max_file_kib * 1024).min(budget - used);
         if candidate.text.len() > limit {
             // Avoid a nearly empty final file; favor complete smaller sources.
             if limit < 1024 {
@@ -699,13 +817,35 @@ fn choose_evidence(mut candidates: Vec<Candidate>, warnings: &mut Vec<String>) -
     if eligible > chosen.len() {
         warnings.push(format!("{} distinct eligible source files were omitted by the evidence budget; {} files selected.", eligible - chosen.len(), chosen.len()));
     }
-    chosen
+    for (focus, eligible) in options.focus.iter().zip(focused_counts) {
+        let count = chosen
+            .iter()
+            .filter(|c| matches_focus(&c.path, focus))
+            .count();
+        ensure!(
+            count > 0,
+            "no evidence retained for --focus {focus:?}; check eligible paths, duplicate content and collection limits. {}",
+            warnings.join(" ")
+        );
+        warnings.push(format!(
+            "Focus {focus:?}: selected {count} of {eligible} distinct matching sources."
+        ));
+    }
+    Ok(chosen)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
+
+    fn read_archive(bytes: &[u8], prefix: Option<&str>) -> Result<ArchiveContents> {
+        super::read_archive(
+            bytes,
+            prefix,
+            CollectionOptions::default().max_file_kib * 1024,
+        )
+    }
 
     fn archive(entries: &[(&str, &[u8], tar::EntryType)]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -835,18 +975,161 @@ mod tests {
             })
             .collect();
         let mut warnings = Vec::new();
-        let selected = choose_evidence(candidates, &mut warnings);
-        assert!(selected.len() <= MAX_EVIDENCE_FILES);
-        assert!(selected.iter().map(|file| file.text.len()).sum::<usize>() <= MAX_EVIDENCE_BYTES);
+        let options = CollectionOptions::default();
+        let selected = choose_evidence(candidates, &options, &mut warnings).unwrap();
+        assert!(selected.len() <= options.max_files);
+        assert!(
+            selected.iter().map(|file| file.text.len()).sum::<usize>()
+                <= options.max_evidence_kib * 1024
+        );
         assert!(
             selected
                 .iter()
-                .all(|file| file.text.len() <= MAX_FILE_BYTES)
+                .all(|file| file.text.len() <= options.max_file_kib * 1024)
         );
         for kind in ["documentation", "api", "example", "test"] {
             assert!(selected.iter().any(|file| file.kind == kind));
         }
         assert!(warnings.iter().any(|warning| warning.contains("omitted")));
+    }
+
+    fn source(path: &str) -> Candidate {
+        Candidate {
+            path: path.into(),
+            kind: classify(path).unwrap(),
+            text: format!("// {path}"),
+            url: format!("https://example.test/{path}"),
+            published: true,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn focus_preserves_identity_and_selects_module_files_on_path_boundaries() {
+        let candidates = [
+            "src/network.rs",
+            "src/net/peer.rs",
+            "README.md",
+            "Cargo.toml",
+            "src/net.rs",
+            "tests/chat.rs",
+            ".cargo_vcs_info.json",
+            "src/net/mod.rs",
+        ]
+        .map(source);
+        let options = CollectionOptions {
+            max_files: 5,
+            focus: vec!["tests/chat.rs".into(), "src/net".into()],
+            ..Default::default()
+        };
+        let mut warnings = vec![];
+        let chosen = choose_evidence(candidates.into(), &options, &mut warnings).unwrap();
+        assert_eq!(
+            chosen.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+            [
+                "Cargo.toml",
+                ".cargo_vcs_info.json",
+                "tests/chat.rs",
+                "src/net.rs",
+                "src/net/mod.rs"
+            ]
+        );
+        assert!(warnings.iter().any(|line| line.contains("selected 2 of 3")));
+    }
+
+    #[test]
+    fn explicit_paths_win_deduplication_and_missing_focus_is_an_error() {
+        let mut copy = source("docs/api.md");
+        copy.published = false;
+        copy.text = source("README.md").text;
+        let mut options = CollectionOptions {
+            focus: vec!["docs/api.md".into()],
+            ..Default::default()
+        };
+        let chosen =
+            choose_evidence(vec![source("README.md"), copy], &options, &mut vec![]).unwrap();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].path, "docs/api.md");
+        options.focus.push("src/missing".into());
+        let error = choose_evidence(chosen, &options, &mut vec![]).unwrap_err();
+        assert!(error.to_string().contains("src/missing"));
+    }
+
+    #[test]
+    fn larger_file_limit_reaches_the_archive_and_total_is_still_bounded() {
+        let body = "a".repeat(70 * 1024);
+        let fixture = archive(&[
+            ("crate/src/net.rs", body.as_bytes(), tar::EntryType::Regular),
+            (
+                "crate/src/peer.rs",
+                "é".repeat(24000).as_bytes(),
+                tar::EntryType::Regular,
+            ),
+        ]);
+        let options = CollectionOptions {
+            max_file_kib: 64,
+            max_evidence_kib: 80,
+            ..Default::default()
+        };
+        let files =
+            super::read_archive(&fixture, Some("crate"), options.max_file_kib * 1024).unwrap();
+        let candidates = candidates_from(&files, true, |name| name.into());
+        let mut warnings = vec![];
+        let chosen = choose_evidence(candidates, &options, &mut warnings).unwrap();
+        assert_eq!(chosen[0].text.len(), 64 * 1024);
+        assert_eq!(chosen[1].text.len(), 16 * 1024);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.contains("bounded prefix"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn options_reject_invalid_limits_and_non_relative_paths() {
+        let mut options = CollectionOptions::default();
+        options.validate().unwrap();
+        for path in [
+            "",
+            "../docs",
+            "src/./lib",
+            "src//lib",
+            "/tmp",
+            "c:/test",
+            "src\\lib",
+            "a\nb",
+        ] {
+            options.focus = vec![path.into()];
+            assert!(options.validate().is_err(), "{path:?}");
+        }
+        for value in [0, usize::MAX] {
+            assert!(
+                CollectionOptions {
+                    max_files: value,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(
+                CollectionOptions {
+                    max_file_kib: value,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+            assert!(
+                CollectionOptions {
+                    max_evidence_kib: value,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
     }
 
     #[test]

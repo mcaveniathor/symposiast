@@ -33,6 +33,8 @@ enum Commands {
         version: Option<String>,
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        collection: collect::CollectionOptions,
     },
     /// Collect, analyze, verify, and render a Symposium plugin.
     Build {
@@ -41,6 +43,8 @@ enum Commands {
         version: Option<String>,
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        collection: collect::CollectionOptions,
         #[arg(long, value_enum, default_value = "codex")]
         agent: AgentKind,
         #[arg(long)]
@@ -114,6 +118,8 @@ enum Commands {
         bundle: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        #[command(flatten)]
+        collection: collect::CollectionOptions,
         #[arg(long, value_enum, default_value = "codex")]
         agent: AgentKind,
         #[arg(long)]
@@ -226,8 +232,11 @@ async fn main() -> Result<()> {
             name,
             version,
             output,
+            collection,
         } => {
-            let bundle = collect::collect(&name, version.as_deref(), &output).await?;
+            let bundle =
+                collect::collect_with_options(&name, version.as_deref(), &output, &collection)
+                    .await?;
             bundle.save(&output)?;
             println!(
                 "Collected {} {} into {}",
@@ -243,6 +252,7 @@ async fn main() -> Result<()> {
             name,
             version,
             output,
+            collection,
             agent,
             agent_executable,
             reviewer,
@@ -260,7 +270,7 @@ async fn main() -> Result<()> {
                 timeout,
                 skip_verify,
             )?;
-            collect::collect(&name, version.as_deref(), &output)
+            collect::collect_with_options(&name, version.as_deref(), &output, &collection)
                 .await?
                 .save(&output)?;
             analyze(&output, opts).await?;
@@ -353,6 +363,7 @@ async fn main() -> Result<()> {
         Commands::Refresh {
             bundle,
             output,
+            collection,
             agent,
             agent_executable,
             timeout,
@@ -361,7 +372,8 @@ async fn main() -> Result<()> {
             if output.exists() && output.canonicalize()? == bundle.canonicalize()? {
                 bail!("refresh needs a new output directory");
             }
-            let new = collect::collect(&old.release.name, None, &output).await?;
+            let new = collect::collect_with_options(&old.release.name, None, &output, &collection)
+                .await?;
             new.save(&output)?;
             eprintln!(
                 "Refreshing {}: {} -> {}",
@@ -375,4 +387,43 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_collection_commands_accept_the_same_limits_and_ordered_focus() {
+        for command in ["collect", "build", "refresh"] {
+            let cli = Cli::try_parse_from([
+                "symposiast",
+                command,
+                "input",
+                "--output",
+                "out",
+                "--focus",
+                "src/net",
+                "--focus",
+                "tests/chat.rs",
+                "--max-files",
+                "80",
+                "--max-file-kib",
+                "96",
+                "--max-evidence-kib",
+                "640",
+            ])
+            .unwrap();
+            let collection = match cli.command {
+                Commands::Collect { collection, .. }
+                | Commands::Build { collection, .. }
+                | Commands::Refresh { collection, .. } => collection,
+                _ => unreachable!(),
+            };
+            assert_eq!(collection.focus, ["src/net", "tests/chat.rs"]);
+            assert_eq!(collection.max_files, 80);
+            assert_eq!(collection.max_file_kib, 96);
+            assert_eq!(collection.max_evidence_kib, 640);
+        }
+    }
 }
