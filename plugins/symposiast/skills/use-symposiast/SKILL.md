@@ -57,6 +57,10 @@ These are alternative workflows for a new directory, not commands to run after a
 
 Add `--reviewer codex` or `--reviewer claude-code` only when a separate review is desired by the workflow. A reviewer adds a provider invocation. Do not recursively delegate analysis to the same task, add unbounded retries, or launch extra reviewers by default.
 
+### Focus the evidence
+
+When a task needs source outside the default sample, check `symposiast collect --help` for `--focus`. Use a new bundle and repeat the option in order of importance, for example `--focus src/net --focus tests/chat.rs`. Paths are relative to the crate or pinned repository. A module stem includes its Rust file and subdirectory. Inspect the selected counts, truncation warnings and example inventory. Increase `--max-files`, `--max-file-kib` or `--max-evidence-kib` only as needed. The full agent job must still fit in 2 MiB. Recheck source IDs and example coverage after changing the scope. Repeat the options on `build` or `refresh` when needed.
+
 ## Inspect and verify before applying
 
 - Read collection warnings. Selection is bounded; missing repository evidence, truncated files, and omitted sources limit coverage. Collection does not crawl arbitrary documentation websites.

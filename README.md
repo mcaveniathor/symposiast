@@ -45,6 +45,44 @@ Each run resolves and verifies a crate archive, gathers bounded release evidence
 
 Analysis and verification run in a staged bundle. If a step fails, the previous bundle remains intact and the error identifies the retained failed run for inspection. `--timeout` bounds each agent invocation and each recipe check. `--skip-verify` produces explicitly unverified recipes.
 
+## Focus on a large crate
+
+If the default sample misses a module, request it when collecting the release.
+For example, to cover Soapbox's prediction and projectile rules together, run
+
+```sh
+symposiast collect soapbox --version 0.3.0 \
+  --focus src/multiplayer --focus src/physics --focus tests/projectiles.rs \
+  --max-files 96 --max-file-kib 96 --max-evidence-kib 896 \
+  --output .symposiast/soapbox-rules
+```
+
+Use the same options on `build` or `refresh`. Repeat them on a refresh to
+request the same scope. Existing bundles keep their frozen sources.
+
+- Use literal, case-sensitive paths relative to the packaged crate or the
+  pinned repository. `--focus src/net` matches `src/net.rs` and files below
+  `src/net/`. Use `src/net/mod.rs` for just that file. Use forward slashes
+  without a trailing slash. No local files are read from these paths.
+- The published manifest and release metadata have first priority. Focus
+  paths follow in command-line order. The regular sample fills remaining
+  space. Only eligible, distinct sources count. Check the selection counts
+  and any prefix warnings in `bundle.json`. A path with no retained match
+  fails collection before the bundle is written.
+- Changing the selection can change source and example IDs. Check the
+  inventory and revisit citations before reusing an analysis.
+
+| Option | Default | Allowed values |
+| --- | ---: | ---: |
+| `--max-files` | 48 | 1–256 |
+| `--max-file-kib` | 48 | 1–256 |
+| `--max-evidence-kib` | 320 | 1–1024 |
+
+Archive safety limits still apply. Agent jobs also have a 2 MiB limit
+including numbered lines, examples and any analysis under review. If a job
+is too large, collect a smaller sample with the same focus or import a
+reviewed analysis. The adapter never silently drops sources.
+
 ## Inspect, retry, and refresh
 
 Collection and analysis can be separate:
