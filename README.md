@@ -51,11 +51,17 @@ If the default sample misses a module, request it when collecting the release.
 For example, to cover Soapbox's prediction and projectile rules together, run
 
 ```sh
-symposiast collect soapbox --version 0.3.0 \
+symposiast collect soapbox --version 0.4.0 \
   --focus src/multiplayer --focus src/physics --focus tests/projectiles.rs \
   --max-files 96 --max-file-kib 96 --max-evidence-kib 896 \
-  --output .symposiast/soapbox-rules
+  --output .symposiast/soapbox-0.4.0-rules
 ```
+
+This collects source evidence for Soapbox 0.4.0. To compile the nine
+recipes from the [Soapbox Book](https://mcaveniathor.github.io/soapbox/symposium.html#build-the-skill),
+run `python3 tools/symposium.py` from the Soapbox checkout containing the
+0.4.0 recipes. The script uses its own focus paths and imports the
+checked-in analysis. Its citations depend on that exact collection order.
 
 Use the same options on `build` or `refresh`. Repeat them on a refresh to
 request the same scope. Existing bundles keep their frozen sources.
